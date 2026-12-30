@@ -17,15 +17,16 @@ Key guarantees:
   atomically renamed via :func:`os.replace` on success; cleaned up on error
   or cancellation.
 * After muxing, :func:`verify_output` runs ``ffprobe`` to check stream counts,
-  language/title metadata, duration, and that the video stream was copied
-  without re-encoding.
+  language/title metadata, duration, that the video stream was copied without
+  re-encoding, and that every audio packet is physically interleaved with the
+  video within a 2-second window.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +57,10 @@ SUPPORTED_CODECS: dict[str, str] = {
 
 MP4_UNSAFE_CODECS = {"flac"}
 
+#: Maximum allowed distance between an audio packet's PTS and the video packet
+#: physically written around the same file position.
+MAX_INTERLEAVE_DELAY = 2.0
+
 
 @dataclass(frozen=True, slots=True)
 class VerificationReport:
@@ -66,12 +71,19 @@ class VerificationReport:
     audio_count_ok: bool
     duration_ok: bool
     metadata_ok: bool
+    interleaving_ok: bool = True
     warnings: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
         """``True`` when all mandatory checks passed."""
-        return self.video_copied and self.audio_count_ok and self.duration_ok and self.metadata_ok
+        return (
+            self.video_copied
+            and self.audio_count_ok
+            and self.duration_ok
+            and self.metadata_ok
+            and self.interleaving_ok
+        )
 
 
 def default_bitrate_kbps(codec: str, channels: int) -> int | None:
@@ -344,6 +356,19 @@ def build_ffmpeg_command(job: ExportJob, temp_output: Path) -> tuple[list[str], 
         str(job.master.path),
     ]
 
+    # FFmpeg's new scheduler chokes/unchokes entire input demuxers. When a
+    # sparse subtitle stream shares the master demux with video/copied audio,
+    # the master reader is repeatedly unchoked to reach the next subtitle while
+    # the filtered/encoded B audio (from another input) is left behind. With
+    # max_interleave_delta the muxer then flushes video ahead and writes all
+    # late audio packets in clumps next to later video frames. Mapping the
+    # master subtitles from a second reader keeps the master video/audio and
+    # the B tracks advancing together, without re-encoding or buffering the
+    # whole file in memory.
+    isolate_master_subtitles = job.master.subtitle_count > 0
+    if isolate_master_subtitles:
+        args += ["-i", str(job.master.path)]
+
     # Collect all unique sources
     unique_sources: list[MediaInfo] = [job.source]
     for tr in job.tracks:
@@ -351,9 +376,10 @@ def build_ffmpeg_command(job: ExportJob, temp_output: Path) -> tuple[list[str], 
         if src.path.resolve() not in [s.path.resolve() for s in unique_sources]:
             unique_sources.append(src)
 
+    first_source_input = 2 if isolate_master_subtitles else 1
     source_input_map: dict[Path, int] = {}
     for i, src in enumerate(unique_sources):
-        src_idx = 1 + i
+        src_idx = first_source_input + i
         source_input_map[src.path.resolve()] = src_idx
         if direct_copy:
             if eff_offset >= 0:
@@ -402,18 +428,24 @@ def build_ffmpeg_command(job: ExportJob, temp_output: Path) -> tuple[list[str], 
                 )
             filter_chains.append(fc)
 
+    # All inputs must precede FFmpeg output options (``-map``, codecs...).
+    subtitle_input_base = first_source_input + len(unique_sources)
+    for subtitle_path in job.subtitle_paths:
+        args += ["-i", str(subtitle_path)]
+
     if filter_chains:
         args += ["-filter_complex", ";".join(filter_chains)]
 
     # Stream mapping from master. Keep video, chapters and attachments, while
     # allowing individual original audio tracks to be removed.
-    args += ["-map", "0:v?", "-map", "0:s?", "-map", "0:t?", "-map_chapters", "0"]
+    subtitle_input = "1" if isolate_master_subtitles else "0"
+    args += ["-map", "0:v?", "-map", f"{subtitle_input}:s?", "-map", "0:t?", "-map_chapters", "0"]
     for position in valid_master_positions:
         args += ["-map", f"0:{job.master.audio_streams[position].index}"]
     base_audio_idx = len(valid_master_positions)
 
-    for subtitle_path in job.subtitle_paths:
-        args += ["-i", str(subtitle_path), "-map", f"{len(unique_sources) + 1}:s?"]
+    for sub_idx in range(len(job.subtitle_paths)):
+        args += ["-map", f"{subtitle_input_base + sub_idx}:s?"]
 
     for k, tr in enumerate(job.tracks):
         src = tr.source or job.source
@@ -567,6 +599,150 @@ def export(
     return report
 
 
+@dataclass(frozen=True, slots=True)
+class _InterleavingStats:
+    """Result of checking physical audio/video packet interleaving."""
+
+    ok: bool
+    bad_packets: int
+    total_packets: int
+    max_delay: float
+    worst_stream: int | None = None
+
+
+def _analyze_interleaving(
+    lines: Iterable[str],
+    video_stream_index: int,
+    audio_stream_indices: set[int],
+    *,
+    limit: float = MAX_INTERLEAVE_DELAY,
+) -> _InterleavingStats:
+    """Check packet CSV lines against the video packet written nearby.
+
+    ``lines`` must be in file order as emitted by ``ffprobe``. For each audio
+    packet we compare its PTS with the closest video packet before or after it
+    in physical file order, using both packet position and stream index from
+    ``-show_entries packet=stream_index,pts_time,pos``.
+    """
+    prev_video_pts: float | None = None
+    pending_audio: list[tuple[float, int]] = []
+    bad = total = 0
+    max_delay = 0.0
+    worst_stream: int | None = None
+    seen_video = False
+
+    def record(delay: float, stream_index: int) -> None:
+        nonlocal bad, max_delay, worst_stream
+        if delay > max_delay:
+            max_delay = delay
+            worst_stream = stream_index
+        if delay > limit:
+            bad += 1
+
+    for raw in lines:
+        parts = raw.strip().split(",")
+        if len(parts) < 3:
+            continue
+        try:
+            stream_index = int(parts[0])
+            pts = float(parts[1])
+            int(parts[2])  # validate the packet has a physical file position
+        except ValueError:
+            continue
+
+        if stream_index == video_stream_index:
+            seen_video = True
+            for audio_pts, audio_stream in pending_audio:
+                delay = abs(audio_pts - pts)
+                if prev_video_pts is not None:
+                    delay = min(delay, abs(audio_pts - prev_video_pts))
+                record(delay, audio_stream)
+            pending_audio.clear()
+            prev_video_pts = pts
+        elif stream_index in audio_stream_indices:
+            total += 1
+            pending_audio.append((pts, stream_index))
+
+    if seen_video and prev_video_pts is not None:
+        for audio_pts, audio_stream in pending_audio:
+            record(abs(audio_pts - prev_video_pts), audio_stream)
+    elif not seen_video:
+        # Audio-only or unreadable video packets: there is no video reference.
+        return _InterleavingStats(ok=True, bad_packets=0, total_packets=total, max_delay=0.0)
+
+    return _InterleavingStats(
+        ok=bad == 0,
+        bad_packets=bad,
+        total_packets=total,
+        max_delay=max_delay,
+        worst_stream=worst_stream,
+    )
+
+
+def _verify_interleaving(
+    output_path: Path,
+    info: MediaInfo,
+    *,
+    cancel: CancelToken | None = None,
+) -> _InterleavingStats:
+    """Probe all packets of ``output_path`` and check physical interleaving."""
+    audio_indices = {stream.index for stream in info.audio_streams}
+    if info.video is None or not audio_indices:
+        return _InterleavingStats(ok=True, bad_packets=0, total_packets=0, max_delay=0.0)
+
+    args = [
+        str(binaries().ffprobe),
+        "-v",
+        "error",
+        "-show_entries",
+        "packet=stream_index,pts_time,pos",
+        "-of",
+        "csv=p=0",
+        str(output_path),
+    ]
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise ExportError(
+            _("No se pudo iniciar ffprobe para verificar el entrelazado del archivo exportado."),
+            str(exc),
+        ) from exc
+
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    def packet_lines() -> Iterable[str]:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            if cancel is not None and cancel.cancelled:
+                proc.kill()
+                proc.wait()
+                cancel.raise_if_cancelled()
+            yield raw.decode("utf-8", errors="replace")
+
+    try:
+        stats = _analyze_interleaving(packet_lines(), info.video.index, audio_indices)
+        _out, err_bytes = proc.communicate()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    if proc.returncode != 0:
+        detail = err_bytes.decode("utf-8", errors="replace").strip()
+        raise ExportError(
+            _("No se pudo verificar el entrelazado del archivo exportado."), detail
+        )
+    return stats
+
+
 def verify_output(
     job: ExportJob,
     output_path: Path,
@@ -644,11 +820,30 @@ def verify_output(
                     )
                 )
 
+    # 5. Physical audio/video interleaving: each audio packet must be written
+    # near the video packet whose PTS is within the allowed window.
+    interleaving_ok = True
+    if info.video is not None and info.audio_streams:
+        stats = _verify_interleaving(output_path, info, cancel=cancel)
+        interleaving_ok = stats.ok
+        if not interleaving_ok:
+            notes.append(
+                _("Entrelazado físico de audio incorrecto: {bad} de {total} paquetes "
+                  "están a más de {limit:.1f} s del vídeo en su posición del archivo "
+                  "(máximo {maxd:.2f} s).").format(
+                    bad=stats.bad_packets,
+                    total=stats.total_packets,
+                    limit=MAX_INTERLEAVE_DELAY,
+                    maxd=stats.max_delay,
+                )
+            )
+
     return VerificationReport(
         info=info,
         video_copied=video_copied,
         audio_count_ok=audio_count_ok,
         duration_ok=duration_ok,
         metadata_ok=metadata_ok,
+        interleaving_ok=interleaving_ok,
         warnings=tuple(notes),
     )
