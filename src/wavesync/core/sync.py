@@ -563,8 +563,8 @@ def _audio_refine(
                         w_first = windows[seg_acc[sub_runs[j + 1][0]][0]]
                         cut, gap = _refine_boundary(
                             refiner,
-                            w_last.start,
-                            w_first.end,
+                            w_last.t_a,
+                            w_first.t_a + w_first.duration,
                             sub_offs[j],
                             sub_offs[j + 1],
                             new_tempo,
