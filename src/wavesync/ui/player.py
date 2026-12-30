@@ -714,7 +714,11 @@ class ABPlayerController:
 
     def pause(self) -> None:
         self.playing = False
-        if not self.gst_available or Gst is None:
+        # The window pauses the comparator whenever leaving any tab, including
+        # Inputs -> Sync before a comparison has ever loaded media.  Transitioning
+        # empty playbins to PAUSED is unnecessary and triggers a GStreamer
+        # gst_object_get_parent critical on some Flatpak runtime versions.
+        if not self.gst_available or Gst is None or self._master is None:
             return
         if self._playbin_a is not None:
             self._playbin_a.set_state(Gst.State.PAUSED)
