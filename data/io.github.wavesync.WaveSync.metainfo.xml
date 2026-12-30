@@ -27,6 +27,15 @@
   <launchable type="desktop-id">io.github.wavesync.WaveSync.desktop</launchable>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.2" date="2026-12-30">
+      <description>
+        <p>Corrección del entrelazado físico del audio añadido:</p>
+        <ul>
+          <li>Las pistas de audio sincronizadas ya no se agrupan en bloques lejanos al vídeo cuando el máster tiene subtítulos dispersos, sin recodificar el vídeo ni alterar la sincronización.</li>
+          <li>La verificación automática posterior a la exportación comprueba con ffprobe que cada paquete de audio esté a menos de 2 s del vídeo escrito en su posición del archivo.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-11-15">
       <description>
         <p>Correcciones de empaquetado y arranque:</p>
